@@ -1,5 +1,5 @@
 from .models import Product, ProductImage, PriceList, Price, Cart, CartItem, Order, OrderItem, ProductCategory
-from .order_service_fee import append_shipment_order_item
+from .order_service_fee import append_shipment_order_item, create_order_items_from_cart
 from .order_emails import send_admin_new_order_email
 from django.conf import settings
 from django.http import FileResponse, HttpResponse, HttpResponseRedirect, JsonResponse
@@ -80,6 +80,7 @@ def _admin_product_to_dict(request, product):
         'type_display': product.get_type_display(),
         'exclude_from_catalog': product.exclude_from_catalog,
         'is_active': product.is_active,
+        'is_gratis': product.is_gratis,
     }
 
 
@@ -94,6 +95,10 @@ def _create_admin_catalog_item_from_post(
     if not name:
         return None, JsonResponse({'detail': 'name is required'}, status=400)
 
+    is_gratis = False
+    if product_type == Product.TYPE_ITEM:
+        is_gratis = _parse_bool_form_value(request.POST.get('is_gratis'), default=False)
+
     product = Product.objects.create(
         name=name,
         description=(request.POST.get('description') or '').strip(),
@@ -103,6 +108,7 @@ def _create_admin_catalog_item_from_post(
         volume_unit=request.POST.get('volume_unit') or 'pcs',
         type=product_type,
         exclude_from_catalog=exclude_from_catalog,
+        is_gratis=is_gratis,
     )
 
     if assign_categories:
@@ -148,6 +154,13 @@ def _update_admin_catalog_item_from_post(
         request.POST.get('is_active'),
         default=product.is_active,
     )
+    if product_type == Product.TYPE_ITEM:
+        product.is_gratis = _parse_bool_form_value(
+            request.POST.get('is_gratis'),
+            default=product.is_gratis,
+        )
+    else:
+        product.is_gratis = False
 
     if assign_categories:
         category_ids = request.POST.getlist('categories')
@@ -761,6 +774,7 @@ def _build_cart_payload(request, cart):
                 'quantity': item.quantity,
                 'subtotal': str(item.subtotal),
                 'image_url': image_url,
+                'is_gratis': bool(item.product.is_gratis),
             })
         cart_total = str(cart.total_cost)
     return {'cart_items': items_data, 'cart_total': cart_total}
@@ -856,11 +870,15 @@ def api_add_cart_item(request):
     except Price.DoesNotExist:
         return JsonResponse({'detail': 'Brak ceny dla tego produktu'}, status=400)
 
+    if quantity > 0 and price_obj.gross_price <= 0:
+        return JsonResponse({'detail': 'Nie można dodać produktu o cenie 0 lub niższej.'}, status=400)
+
     cart, _ = Cart.objects.get_or_create(user=request.user, buyer=buyer)
     cart_item = CartItem.objects.filter(cart=cart, product=product).first()
 
     if cart_item:
         cart_item.quantity += quantity
+        cart_item.is_gratis = bool(product.is_gratis)
         if cart_item.quantity > 0:
             cart_item.save()
         else:
@@ -868,7 +886,13 @@ def api_add_cart_item(request):
     else:
         if quantity <= 0:
             return JsonResponse(_build_cart_payload(request, cart), json_dumps_params={'ensure_ascii': False})
-        CartItem.objects.create(cart=cart, product=product, quantity=quantity, price=price_obj.gross_price)
+        CartItem.objects.create(
+            cart=cart,
+            product=product,
+            quantity=quantity,
+            price=price_obj.gross_price,
+            is_gratis=bool(product.is_gratis),
+        )
 
     # Odśwież koszyk (np. po delete pozycji)
     cart = Cart.objects.filter(user=request.user, buyer=buyer).prefetch_related('items__product', 'items__product__images').first()
@@ -915,10 +939,11 @@ def modify_cart_item_quantity_by(cart, product_id, quantity, operation):
     quantity – dodatnia liczba (delta).
     Zwraca: nowa liczba sztuk (int) lub None, gdy pozycja nie istnieje w koszyku.
     """
-    cart_item = CartItem.objects.filter(cart=cart, product_id=product_id).first()
+    cart_item = CartItem.objects.select_related('product').filter(cart=cart, product_id=product_id).first()
     if not cart_item:
         return None
 
+    cart_item.is_gratis = bool(cart_item.product.is_gratis)
     if operation == 'decrease':
         new_quantity = max(0, cart_item.quantity - quantity)
         if new_quantity == 0:
@@ -1390,16 +1415,20 @@ def api_create_order(request):
     if not cart.items.exists():
         return JsonResponse({'detail': 'Koszyk jest pusty'}, status=400)
 
-    raw_max_payable_amount = body.get('max_payable_amount', cart.total_cost)
+    payable_merchandise = cart.payable_merchandise_total.quantize(Decimal('0.01'))
+    raw_max_payable_amount = body.get('max_payable_amount', payable_merchandise)
     try:
-        max_payable_amount = Decimal(str(raw_max_payable_amount))
+        max_payable_amount = Decimal(str(raw_max_payable_amount)).quantize(Decimal('0.01'))
     except (InvalidOperation, TypeError, ValueError):
         return JsonResponse({'detail': 'Nieprawidłowa wartość max_payable_amount'}, status=400)
 
     if max_payable_amount < 0:
         return JsonResponse({'detail': 'max_payable_amount nie może być ujemne'}, status=400)
-    if max_payable_amount > cart.total_cost:
-        return JsonResponse({'detail': 'max_payable_amount nie może być większe niż total_cost'}, status=400)
+    if max_payable_amount > payable_merchandise:
+        return JsonResponse(
+            {'detail': 'max_payable_amount nie może być większe niż suma pozycji płatnych'},
+            status=400,
+        )
 
     order = Order.objects.create(
         user=request.user,
@@ -1408,13 +1437,7 @@ def api_create_order(request):
         max_payable_amount=max_payable_amount,
     )
 
-    for cart_item in cart.items.all():
-        for _ in range(cart_item.quantity):
-            OrderItem.objects.create(
-                order=order,
-                product=cart_item.product,
-                price=cart_item.price,
-            )
+    create_order_items_from_cart(order, cart)
 
     append_shipment_order_item(order)
 
@@ -1429,6 +1452,8 @@ def api_create_order(request):
             'product_id': oi.product_id,
             'product_name': oi.product.name,
             'price': str(oi.price),
+            'catalog_price': str(oi.catalog_price),
+            'is_gratis': oi.is_gratis,
             'buyer_id': oi.buyer_id,
             'product_type': oi.product.type,
         }
@@ -1482,7 +1507,10 @@ def _serialize_order_item_for_buyer_orders_list(request, order_item, order_buyer
         if first_image and first_image.image
         else None
     )
-    if _is_contributor_funded_order_item(order_item, order_buyer_id):
+    if order_item.is_gratis:
+        buyer_id = None
+        buyer_name = 'Gratis'
+    elif _is_contributor_funded_order_item(order_item, order_buyer_id):
         buyer_id = None
         buyer_name = CONTRIBUTOR_PAYER_LABEL
     else:
@@ -1498,6 +1526,8 @@ def _serialize_order_item_for_buyer_orders_list(request, order_item, order_buyer
         'product_name': order_item.product.name,
         'image_url': image_url,
         'price': str(order_item.price),
+        'catalog_price': str(order_item.catalog_price),
+        'is_gratis': order_item.is_gratis,
         'buyer_id': buyer_id,
         'buyer_name': buyer_name,
         'left_to_pay': str(order_item.left_to_pay),
@@ -1541,7 +1571,7 @@ def api_list_of_orders_for_buyer(request):
             items_data.append(
                 _serialize_order_item_for_buyer_orders_list(request, item, order.buyer_id)
             )
-            if item.buyer_id == buyer.id:
+            if item.buyer_id == buyer.id and not item.is_gratis:
                 left_to_pay_buyer += item.left_to_pay
                 buyer_payable_total += item.price
                 for allocation in item.settlement_allocations.all():
@@ -1614,6 +1644,8 @@ def api_list_of_orders_for_admin(request):
                 'product_name': item.product.name,
                 'image_url': image_url,
                 'price': str(item.price),
+                'catalog_price': str(item.catalog_price),
+                'is_gratis': item.is_gratis,
                 'buyer_id': item.buyer_id,
                 'buyer_name': item.buyer.get_organization_name_or_full_name() or item.buyer.username if item.buyer else None,
                 'left_to_pay': str(item.left_to_pay),
@@ -1768,11 +1800,9 @@ def assign_buyer_to_order_item(request):
 
 
 def _order_buyer_left_to_pay(order):
-    buyer_id = order.buyer_id
     left_to_pay = Decimal('0.00')
-    for item in order.items.all():
-        if item.buyer_id == buyer_id:
-            left_to_pay += item.left_to_pay
+    for item in order.iter_buyer_payable_items():
+        left_to_pay += item.left_to_pay
     return left_to_pay
 
 

@@ -45,6 +45,7 @@ def update_cart(request):
 
             if cart_item:
                 cart_item.quantity = cart_item.quantity + quantity
+                cart_item.is_gratis = bool(product.is_gratis)
                 if cart_item.quantity > 0:
                     cart_item.save()
                 else:
@@ -57,7 +58,8 @@ def update_cart(request):
                     cart=cart,
                     product=product,
                     quantity=quantity,
-                    price=price.gross_price
+                    price=price.gross_price,
+                    is_gratis=bool(product.is_gratis),
                 )
 
             messages.success(request, 'Produkt dodany do koszyka')

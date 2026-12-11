@@ -264,6 +264,8 @@ class MonthlyContributionUsage(models.Model):
             order_item__order__buyer_id=self.profile.user_id,
         ).exclude(
             order_item__buyer_id=F('order_item__order__buyer_id'),
+        ).exclude(
+            order_item__is_gratis=True,
         ).filter(
             Q(
                 payment__payment_date__year=self.year,

@@ -169,11 +169,9 @@ def get_filtered_orders(request):
 
     orders_payload = []
     for order in qs:
-        buyer_id = order.buyer_id
         left_to_pay = Decimal('0.00')
-        for item in order.items.all():
-            if item.buyer_id == buyer_id:
-                left_to_pay += item.left_to_pay
+        for item in order.iter_buyer_payable_items():
+            left_to_pay += item.left_to_pay
         date_str = order.created_at.strftime('%d.%m.%Y')
         orders_payload.append(
             {
@@ -759,7 +757,7 @@ def _delete_payment_and_refresh_affected_orders(payment):
 
 def _order_buyer_left_to_pay_total(order):
     """
-    Suma pozostałości na pozycjach kupującego zamówienia (`item.buyer_id == order.buyer_id`).
+    Suma pozostałości na pozycjach kupującego (`buyer_id == order.buyer_id`), bez pozycji gratis.
 
     Równoważnie suma `price - rozliczone` z alokacji (i przejściowo z M2M) — każde `item.left_to_pay`
     pochodzi z `OrderItem.sum_of_order_item_payments` / `SettlementAllocation`.
@@ -767,9 +765,8 @@ def _order_buyer_left_to_pay_total(order):
     Wywołuj z `order` mającym prefetch `_ORDER_ITEMS_FOR_PAYMENT_PREFETCH` na `items`, żeby uniknąć N+1.
     """
     total = Decimal('0.00')
-    for item in order.items.all():
-        if item.buyer_id == order.buyer_id:
-            total += item.left_to_pay
+    for item in order.iter_buyer_payable_items():
+        total += item.left_to_pay
     return total.quantize(Decimal('0.01'))
 
 
@@ -1038,6 +1035,15 @@ def api_assign_contributions_to_order(request):
                     status=400,
                 )
 
+            if order_items_by_id[order_item_id].is_gratis:
+                return JsonResponse(
+                    {
+                        'status': 'error',
+                        'message': f'Pozycji gratis nie można przypisać do kontrybucji ({order_item_id})',
+                    },
+                    status=400,
+                )
+
             if order_item_id in requested_item_to_payment:
                 return JsonResponse(
                     {'status': 'error', 'message': f'Order item {order_item_id} assigned multiple times'},
@@ -1117,9 +1123,19 @@ def api_assign_contributions_to_order(request):
             if update_fields:
                 order_item.save(update_fields=update_fields)
 
-        # Every order item that was not assigned to a contribution in this modal
-        # should fall back to order buyer.
+        # Pozycje spoza kontrybucji wracają do kupującego. Gratis zostaje bez płatnika i z ceną 0.
         for order_item in order_items_qs.exclude(id__in=requested_order_item_ids):
+            if order_item.is_gratis:
+                update_fields = []
+                if order_item.buyer_id is not None:
+                    order_item.buyer = None
+                    update_fields.append('buyer')
+                if order_item.price != Decimal('0.00'):
+                    order_item.price = Decimal('0.00')
+                    update_fields.append('price')
+                if update_fields:
+                    order_item.save(update_fields=update_fields)
+                continue
             if order_item.buyer_id != order.buyer_id:
                 order_item.buyer = order.buyer
                 order_item.save(update_fields=['buyer'])
@@ -1449,9 +1465,7 @@ def api_create_payment(request):
                 status=201,
             )
 
-        buyer_items = [
-            it for it in order.items.all() if it.buyer_id == order.buyer_id
-        ]
+        buyer_items = list(order.iter_buyer_payable_items())
         if not buyer_items:
             return JsonResponse(
                 {
@@ -1753,7 +1767,7 @@ def api_update_payment(request, payment_id):
                 },
                 status=400,
             )
-        buyer_items = [it for it in order.items.all() if it.buyer_id == order.buyer_id]
+        buyer_items = list(order.iter_buyer_payable_items())
         if not buyer_items:
             return JsonResponse(
                 {
@@ -1968,6 +1982,8 @@ def api_get_order_settlement_data(request):
     q = Decimal('0.01')
 
     for item in order.items.all():
+        if item.is_gratis:
+            continue
         contribution_id = _contribution_payment_id_for_order_item(item)
         if contribution_id is not None:
             paid_from_contributions.append(
@@ -2155,6 +2171,14 @@ def api_assign_order_settlement(request):
                 )
 
             order_item = order_items_by_id[order_item_id]
+            if order_item.is_gratis:
+                return JsonResponse(
+                    {
+                        'status': 'error',
+                        'message': 'Pozycji gratis nie można rozliczyć.',
+                    },
+                    status=400,
+                )
             if order_item.left_to_pay <= Decimal('0.01'):
                 return JsonResponse(
                     {

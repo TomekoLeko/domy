@@ -54,6 +54,11 @@ class Product(models.Model):
     name = models.CharField(max_length=200)
     description = models.TextField(blank=True, null=True)
     is_active = models.BooleanField(default=True)
+    is_gratis = models.BooleanField(
+        default=False,
+        verbose_name='Gratis',
+        help_text='Każda sztuka w nowym zamówieniu ma cenę rozliczenia 0. Cena katalogowa zostaje w wartości zamówienia.',
+    )
     type = models.CharField(
         max_length=20,
         choices=TYPE_CHOICES,
@@ -130,6 +135,16 @@ class Cart(models.Model):
         return sum(item.subtotal for item in self.items.all())
 
     @property
+    def payable_merchandise_total(self):
+        """Suma katalogowa pozycji, które kupujący może opłacić. Gratis nie wchodzi."""
+        total = Decimal('0.00')
+        for item in self.items.all():
+            if item.product.is_gratis:
+                continue
+            total += item.subtotal
+        return total
+
+    @property
     def total_items(self):
         return self.items.count()
 
@@ -138,6 +153,7 @@ class CartItem(models.Model):
     product = models.ForeignKey('Product', on_delete=models.CASCADE)
     quantity = models.PositiveIntegerField(default=1)
     price = models.DecimalField(max_digits=10, decimal_places=2)  # Store the price at the time of adding to cart
+    is_gratis = models.BooleanField(default=False)
     buyer = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -233,8 +249,7 @@ class Order(models.Model):
         if self.payment_status in ('rejected', 'cancelled'):
             return
 
-        buyer_id = self.buyer_id
-        items = [it for it in self.items.all() if it.buyer_id == buyer_id]
+        items = list(self.iter_buyer_payable_items())
         if not items:
             return
 
@@ -253,10 +268,30 @@ class Order(models.Model):
             self.payment_status = new_status
             self.save(update_fields=['payment_status'])
 
+    def iter_buyer_payable_items(self):
+        """
+        Pozycje, które kupujący zamówienia może realnie opłacić.
+
+        Gratis (cena rozliczenia 0, bez płatnika) nie wchodzi do sum „do zapłaty”,
+        statusu płatności ani podziału wpłaty.
+        """
+        buyer_id = self.buyer_id
+        for item in self.items.all():
+            if item.is_gratis:
+                continue
+            if item.buyer_id == buyer_id:
+                yield item
+
 class OrderItem(models.Model):
     order = models.ForeignKey(Order, related_name='items', on_delete=models.CASCADE)
     product = models.ForeignKey('Product', on_delete=models.CASCADE)
-    price = models.DecimalField(max_digits=10, decimal_places=2)  # Price at the time of order
+    price = models.DecimalField(max_digits=10, decimal_places=2)  # Cena rozliczenia w momencie zamówienia
+    catalog_price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        verbose_name='Cena katalogowa',
+    )
+    is_gratis = models.BooleanField(default=False)
     buyer = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

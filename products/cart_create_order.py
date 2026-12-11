@@ -1,4 +1,4 @@
-from .models import Product, Cart, CartItem, Order, OrderItem
+from .models import Product, Cart, Order
 from django.http import HttpResponseRedirect, JsonResponse
 from django.urls import reverse
 from django.shortcuts import get_object_or_404, redirect
@@ -9,7 +9,7 @@ from django.db import transaction
 from stock.models import StockReduction
 from django.utils import timezone
 from django.contrib import messages
-from .order_service_fee import append_shipment_order_item
+from .order_service_fee import append_shipment_order_item, create_order_items_from_cart
 from .order_emails import send_admin_new_order_email
 
 
@@ -19,7 +19,9 @@ def create_stock_reductions(order, order_items):
 
 
 def create_stock_reduction_for_order_item(order_item, stock_type='virtual'):
-    """Tworzy pojedynczą redukcję magazynową dla pozycji zamówienia (pomija produkty niebędące towarem)."""
+    """Tworzy pojedynczą redukcję magazynową dla pozycji zamówienia (pomija gratis i produkty niebędące towarem)."""
+    if order_item.is_gratis:
+        return None
     if order_item.product.type != Product.TYPE_ITEM:
         return None
     return StockReduction.objects.create(
@@ -49,16 +51,10 @@ def create_order(request):
             user=request.user,
             buyer=cart.buyer,
             total_cost=cart.total_cost,
-            max_payable_amount=cart.total_cost,
+            max_payable_amount=cart.payable_merchandise_total,
         )
 
-        for cart_item in cart.items.all():
-            for _ in range(cart_item.quantity):
-                OrderItem.objects.create(
-                    order=order,
-                    product=cart_item.product,
-                    price=cart_item.price,
-                )
+        create_order_items_from_cart(order, cart)
 
         append_shipment_order_item(order)
 
