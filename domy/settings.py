@@ -75,6 +75,7 @@ INSTALLED_APPS = [
     'finance',
     'stock',
     'shipping',
+    'crm.apps.CrmConfig',
 ]
 
 MIDDLEWARE = [
