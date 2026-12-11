@@ -2,12 +2,13 @@
 
 import json
 import re
+from datetime import date
 
 from django.db import IntegrityError, transaction
 from django.http import JsonResponse
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from .models import Lead
+from .models import CrmMessageSettings, Lead
 
 JSON_DUMPS = {'ensure_ascii': False}
 
@@ -41,7 +42,7 @@ def _json_error(detail, status):
 def _require_admin(request):
     if not request.user.is_authenticated:
         return _json_error('Authentication required', 401)
-    if not (request.user.is_staff or request.user.is_superuser):
+    if not request.user.is_superuser:
         return _json_error('Brak uprawnień.', 403)
     return None
 
@@ -137,6 +138,7 @@ def lead_to_dict(lead):
         'id_placowki': lead.id_placowki,
         'liczba_dzieci': _export_liczba_dzieci(lead.liczba_dzieci),
         'status': lead.status,
+        'last_contact_at': lead.last_contact_at.isoformat() if lead.last_contact_at else None,
         'created_at': lead.created_at.isoformat() if lead.created_at else None,
         'updated_at': lead.updated_at.isoformat() if lead.updated_at else None,
     }
@@ -333,5 +335,102 @@ def api_update_lead_status(request, lead_id):
     lead.save(update_fields=['status', 'updated_at'])
     return JsonResponse(
         {'status': 'success', 'lead': lead_to_dict(lead)},
+        json_dumps_params=JSON_DUMPS,
+    )
+
+
+_CONTACT_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
+
+
+def _parse_last_contact_at(value):
+    if value is None or value == '':
+        return None, None
+    if not isinstance(value, str) or _CONTACT_DATE.fullmatch(value) is None:
+        return None, _json_error('Nieprawidłowa data ostatniego kontaktu.', 400)
+    try:
+        return date.fromisoformat(value), None
+    except ValueError:
+        return None, _json_error('Nieprawidłowa data ostatniego kontaktu.', 400)
+
+
+@require_POST
+def api_update_lead_last_contact(request, lead_id):
+    denied = _require_admin(request)
+    if denied:
+        return denied
+
+    lead = Lead.objects.filter(pk=lead_id).first()
+    if lead is None:
+        return _json_error('Nie znaleziono leada.', 404)
+
+    data, error = _read_json(request)
+    if error:
+        return error
+    if not isinstance(data, dict):
+        return _json_error('Oczekiwano obiektu.', 400)
+    if 'last_contact_at' not in data:
+        return _json_error('Brak daty ostatniego kontaktu.', 400)
+
+    parsed, parse_error = _parse_last_contact_at(data.get('last_contact_at'))
+    if parse_error:
+        return parse_error
+
+    lead.last_contact_at = parsed
+    lead.save(update_fields=['last_contact_at', 'updated_at'])
+    return JsonResponse(
+        {'status': 'success', 'lead': lead_to_dict(lead)},
+        json_dumps_params=JSON_DUMPS,
+    )
+
+
+MESSAGE_SETTING_FIELDS = (
+    'proposal_subject',
+    'proposal_body',
+    'reminder_subject',
+    'reminder_body',
+)
+MESSAGE_SUBJECT_FIELDS = frozenset({'proposal_subject', 'reminder_subject'})
+MESSAGE_SUBJECT_MAX_LENGTH = 200
+
+
+def _message_settings_dict(settings_row):
+    return {field: getattr(settings_row, field) for field in MESSAGE_SETTING_FIELDS}
+
+
+@require_http_methods(['GET', 'POST', 'PUT'])
+def api_crm_message_settings(request):
+    denied = _require_admin(request)
+    if denied:
+        return denied
+
+    settings_row = CrmMessageSettings.get_solo()
+    if request.method == 'GET':
+        return JsonResponse(_message_settings_dict(settings_row), json_dumps_params=JSON_DUMPS)
+
+    data, error = _read_json(request)
+    if error:
+        return error
+    if not isinstance(data, dict):
+        return _json_error('Oczekiwano obiektu.', 400)
+
+    updated = []
+    for field in MESSAGE_SETTING_FIELDS:
+        if field not in data:
+            continue
+        value = data[field]
+        if value is None:
+            value = ''
+        if not isinstance(value, str):
+            return _json_error('Pola szablonów muszą być tekstem.', 400)
+        if field in MESSAGE_SUBJECT_FIELDS and len(value) > MESSAGE_SUBJECT_MAX_LENGTH:
+            return _json_error('Tytuł może mieć co najwyżej 200 znaków.', 400)
+        setattr(settings_row, field, value)
+        updated.append(field)
+
+    if updated:
+        settings_row.save(update_fields=updated)
+
+    return JsonResponse(
+        {'status': 'success', **_message_settings_dict(settings_row)},
         json_dumps_params=JSON_DUMPS,
     )
