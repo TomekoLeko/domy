@@ -289,3 +289,64 @@ class StockInventoryApiTests(TestCase):
         self.assertEqual(entry.quantity, 2)
         self.assertEqual(entry.net_cost, Decimal('4.80'))
         self.assertEqual(calculate_physical_stock_level(self.product), 12)
+
+    def test_delete_draft_does_not_change_stock(self):
+        self._login_staff()
+        start = self._post_json('api_start_stock_inventory')
+        inventory = start.json()['inventory']
+        line = next(item for item in inventory['lines'] if item['product_id'] == self.product.id)
+        self._post_json(
+            'api_update_stock_inventory',
+            {'lines': [{'id': line['id'], 'counted_quantity': 1, 'notes': ''}]},
+            args=[inventory['id']],
+        )
+
+        stock_before = calculate_physical_stock_level(self.product)
+        response = self._post_json('api_delete_stock_inventory', {}, args=[inventory['id']])
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(StockInventory.objects.filter(pk=inventory['id']).exists())
+        self.assertEqual(calculate_physical_stock_level(self.product), stock_before)
+        self.assertFalse(StockReduction.objects.filter(stock_inventory_id=inventory['id']).exists())
+        self.assertFalse(StockEntry.objects.filter(stock_inventory_id=inventory['id']).exists())
+
+    def test_delete_approved_keeps_stock_and_detaches_movements(self):
+        self._login_staff()
+        start = self._post_json('api_start_stock_inventory')
+        inventory = start.json()['inventory']
+        flour_line = next(item for item in inventory['lines'] if item['product_id'] == self.product.id)
+        sugar_line = next(item for item in inventory['lines'] if item['product_id'] == self.zero_product.id)
+        approve = self._post_json(
+            'api_approve_stock_inventory',
+            {
+                'lines': [
+                    {'id': flour_line['id'], 'counted_quantity': 8, 'notes': ''},
+                    {'id': sugar_line['id'], 'counted_quantity': 3, 'notes': ''},
+                ]
+            },
+            args=[inventory['id']],
+        )
+        self.assertEqual(approve.status_code, 200)
+
+        flour_stock_before = calculate_physical_stock_level(self.product)
+        sugar_stock_before = calculate_physical_stock_level(self.zero_product)
+        flour_reduction = StockReduction.objects.get(
+            stock_inventory_id=inventory['id'],
+            product=self.product,
+        )
+        sugar_entry = StockEntry.objects.get(
+            stock_inventory_id=inventory['id'],
+            product=self.zero_product,
+        )
+
+        response = self._post_json('api_delete_stock_inventory', {}, args=[inventory['id']])
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(StockInventory.objects.filter(pk=inventory['id']).exists())
+        self.assertEqual(calculate_physical_stock_level(self.product), flour_stock_before)
+        self.assertEqual(calculate_physical_stock_level(self.zero_product), sugar_stock_before)
+
+        flour_reduction.refresh_from_db()
+        sugar_entry.refresh_from_db()
+        self.assertIsNone(flour_reduction.stock_inventory_id)
+        self.assertIsNone(sugar_entry.stock_inventory_id)
+        self.assertTrue(StockReduction.objects.filter(pk=flour_reduction.pk).exists())
+        self.assertTrue(StockEntry.objects.filter(pk=sugar_entry.pk).exists())

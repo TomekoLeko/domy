@@ -27,6 +27,7 @@ from stock.supply_orders_api import (
 from stock.inventory_api import (
     api_approve_stock_inventory,
     api_cancel_stock_inventory,
+    api_delete_stock_inventory,
     api_get_stock_inventory,
     api_list_stock_inventories,
     api_start_stock_inventory,
@@ -164,6 +165,11 @@ urlpatterns = [
         'api/stock/inventories/<int:inventory_id>/cancel/',
         api_cancel_stock_inventory,
         name='api_cancel_stock_inventory',
+    ),
+    path(
+        'api/stock/inventories/<int:inventory_id>/delete/',
+        api_delete_stock_inventory,
+        name='api_delete_stock_inventory',
     ),
 
     path('orders/', views.orders, name='orders'),

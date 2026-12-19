@@ -422,3 +422,24 @@ def api_cancel_stock_inventory(request, inventory_id):
         {'status': 'success', 'inventory_id': deleted_id},
         json_dumps_params={'ensure_ascii': False},
     )
+
+
+@require_POST
+@require_authenticated_staff_or_superuser
+def api_delete_stock_inventory(request, inventory_id):
+    """Usuwa szkic albo zatwierdzony remanent bez zmiany stanu magazynu."""
+    inventory = get_object_or_404(StockInventory, pk=inventory_id)
+
+    with transaction.atomic():
+        locked = StockInventory.objects.select_for_update().get(pk=inventory.pk)
+        deleted_id = locked.id
+        if locked.status == StockInventory.STATUS_APPROVED:
+            # PROTECT na FK: odpinamy korekty, żeby nie ruszać żywego stanu.
+            StockEntry.objects.filter(stock_inventory=locked).update(stock_inventory=None)
+            StockReduction.objects.filter(stock_inventory=locked).update(stock_inventory=None)
+        locked.delete()
+
+    return JsonResponse(
+        {'status': 'success', 'inventory_id': deleted_id},
+        json_dumps_params={'ensure_ascii': False},
+    )
