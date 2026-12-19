@@ -1,4 +1,6 @@
+from django.conf import settings
 from django.db import models
+from django.db.models import Q
 from products.models import Product, Order
 from datetime import datetime
 from django.utils import timezone
@@ -104,7 +106,20 @@ class StockEntry(models.Model):
     ]
 
     product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name='stock_entries')
-    supply_order = models.ForeignKey(SupplyOrder, on_delete=models.PROTECT, related_name='stock_entries')
+    supply_order = models.ForeignKey(
+        SupplyOrder,
+        on_delete=models.PROTECT,
+        related_name='stock_entries',
+        null=True,
+        blank=True,
+    )
+    stock_inventory = models.ForeignKey(
+        'StockInventory',
+        on_delete=models.PROTECT,
+        related_name='stock_entries',
+        null=True,
+        blank=True,
+    )
     quantity = models.PositiveIntegerField()
     net_cost = models.DecimalField(max_digits=10, decimal_places=2)
     gross_cost = models.DecimalField(max_digits=10, decimal_places=2)
@@ -173,7 +188,20 @@ class StockReduction(models.Model):
     ]
 
     product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name='stock_reductions')
-    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name='stock_reductions')
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name='stock_reductions',
+        null=True,
+        blank=True,
+    )
+    stock_inventory = models.ForeignKey(
+        'StockInventory',
+        on_delete=models.PROTECT,
+        related_name='stock_reductions',
+        null=True,
+        blank=True,
+    )
     order_item = models.ForeignKey('products.OrderItem', on_delete=models.PROTECT, related_name='stock_reductions', null=True, blank=True)
     quantity = models.PositiveIntegerField()
     stock_entry = models.ForeignKey(StockEntry, on_delete=models.SET_NULL, null=True, blank=True, related_name='reductions')
@@ -219,6 +247,7 @@ class StockReduction(models.Model):
                         product=self.product,
                         order=self.order,
                         order_item=self.order_item,
+                        stock_inventory=self.stock_inventory,
                         stock_type=self.stock_type,
                         quantity=remaining_quantity
                     )
@@ -228,4 +257,80 @@ class StockReduction(models.Model):
     class Meta:
         ordering = ['-created_at']
         verbose_name = "Wydanie towaru"
-        verbose_name_plural = "Wydania towaru" 
+        verbose_name_plural = "Wydania towaru"
+
+
+class StockInventory(models.Model):
+    STATUS_DRAFT = 'draft'
+    STATUS_APPROVED = 'approved'
+    STATUS_CHOICES = [
+        (STATUS_DRAFT, 'Szkic'),
+        (STATUS_APPROVED, 'Zatwierdzony'),
+    ]
+
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_DRAFT)
+    created_at = models.DateTimeField(auto_now_add=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_stock_inventories',
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='approved_stock_inventories',
+    )
+
+    def __str__(self):
+        return f"Remanent #{self.pk} ({self.get_status_display()})"
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Remanent'
+        verbose_name_plural = 'Remanenty'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['status'],
+                condition=Q(status='draft'),
+                name='unique_open_stock_inventory_draft',
+            ),
+        ]
+
+
+class StockInventoryLine(models.Model):
+    inventory = models.ForeignKey(
+        StockInventory,
+        on_delete=models.CASCADE,
+        related_name='lines',
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name='stock_inventory_lines',
+    )
+    product_name = models.CharField(max_length=200)
+    unit = models.CharField(max_length=20)
+    snapshot_quantity = models.IntegerField()
+    virtual_snapshot_quantity = models.IntegerField(default=0)
+    counted_quantity = models.IntegerField()
+    unit_price_net = models.DecimalField(max_digits=10, decimal_places=2)
+    notes = models.CharField(max_length=255, blank=True, default='')
+
+    def __str__(self):
+        return f"{self.product_name}: {self.counted_quantity}"
+
+    class Meta:
+        ordering = ['product_name', 'id']
+        verbose_name = 'Pozycja remanentu'
+        verbose_name_plural = 'Pozycje remanentu'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['inventory', 'product'],
+                name='unique_stock_inventory_product',
+            ),
+        ]

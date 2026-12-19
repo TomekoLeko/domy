@@ -24,6 +24,15 @@ from stock.supply_orders_api import (
     api_list_supply_orders,
     api_update_supply_order,
 )
+from stock.inventory_api import (
+    api_approve_stock_inventory,
+    api_cancel_stock_inventory,
+    api_delete_stock_inventory,
+    api_get_stock_inventory,
+    api_list_stock_inventories,
+    api_start_stock_inventory,
+    api_update_stock_inventory,
+)
 from .backups_api import api_sync_dev_images
 from . import views
 from . import carts_views
@@ -41,6 +50,7 @@ urlpatterns = [
     ),
     path('api/admin/price-lists/save/', views.api_save_price, name='api_save_price'),
     path('api/admin/products/', views.api_admin_products, name='api_admin_products'),
+    path('api/admin/products/sales/', views.api_admin_product_sales, name='api_admin_product_sales'),
     path('api/admin/products/add/', views.api_admin_add_product, name='api_admin_add_product'),
     path('api/admin/shipments/add/', views.api_admin_add_shipment, name='api_admin_add_shipment'),
     path('api/admin/products/edit/<int:product_id>/', views.api_admin_edit_product, name='api_admin_edit_product'),
@@ -135,6 +145,33 @@ urlpatterns = [
         name='api_delete_vacation',
     ),
     path('api/vacations/notices/', api_vacation_notices, name='api_vacation_notices'),
+    path('api/stock/inventories/', api_list_stock_inventories, name='api_list_stock_inventories'),
+    path('api/stock/inventories/start/', api_start_stock_inventory, name='api_start_stock_inventory'),
+    path(
+        'api/stock/inventories/<int:inventory_id>/',
+        api_get_stock_inventory,
+        name='api_get_stock_inventory',
+    ),
+    path(
+        'api/stock/inventories/<int:inventory_id>/update/',
+        api_update_stock_inventory,
+        name='api_update_stock_inventory',
+    ),
+    path(
+        'api/stock/inventories/<int:inventory_id>/approve/',
+        api_approve_stock_inventory,
+        name='api_approve_stock_inventory',
+    ),
+    path(
+        'api/stock/inventories/<int:inventory_id>/cancel/',
+        api_cancel_stock_inventory,
+        name='api_cancel_stock_inventory',
+    ),
+    path(
+        'api/stock/inventories/<int:inventory_id>/delete/',
+        api_delete_stock_inventory,
+        name='api_delete_stock_inventory',
+    ),
 
     path('orders/', views.orders, name='orders'),
     path('orders/update-status/', views.update_order_status, name='update_order_status'),

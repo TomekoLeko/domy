@@ -530,9 +530,21 @@ def api_product_stock_data(request, product_id):
             'date': entry.created_at.strftime('%Y-%m-%d %H:%M'),
             'quantity': entry.quantity,
             'remaining_quantity': entry.remaining_quantity,
-            'supplier': entry.supply_order.supplier.name if entry.supply_order.supplier else 'N/A',
+            'supplier': (
+                entry.supply_order.supplier.name
+                if entry.supply_order_id and entry.supply_order.supplier
+                else ('Remanent' if entry.stock_inventory_id else 'N/A')
+            ),
             'stock_type': entry.get_stock_type_display(),
-            'order_number': entry.supply_order.order_number if entry.supply_order.order_number else 'N/A',
+            'order_number': (
+                entry.supply_order.order_number
+                if entry.supply_order_id and entry.supply_order.order_number
+                else (
+                    f'Remanent #{entry.stock_inventory_id}'
+                    if entry.stock_inventory_id
+                    else 'N/A'
+                )
+            ),
         })
     
     reductions_data = []
