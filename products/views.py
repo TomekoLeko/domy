@@ -12,15 +12,22 @@ import json
 from decimal import Decimal, InvalidOperation
 from collections import defaultdict
 from django.contrib.auth import get_user_model
-from django.db.models import Q, Sum, F, Prefetch
+from django.db.models import Q, Sum, F, Prefetch, Count
 from django.db import transaction
 from stock.models import StockEntry, StockReduction
 from django.utils import timezone
+from dateutil.relativedelta import relativedelta
 from finance.models import Payment, SettlementAllocation
 from stock.views import calculate_physical_stock_level, calculate_virtual_stock_level
 from users.models import Profile
 from .category_icons import ALLOWED_CATEGORY_ICONS, ALLOWED_CATEGORY_ICON_KEYS, DEFAULT_CATEGORY_ICON
 from io import BytesIO
+
+SALES_PERIOD_MONTHS = {
+    'quarter': 3,
+    'half_year': 6,
+    'year': 12,
+}
 
 def _price_list_to_dict(request, price_list):
     prices_data = []
@@ -55,6 +62,23 @@ def _parse_bool_form_value(value, default=False):
     if isinstance(value, bool):
         return value
     return str(value).lower() in ('1', 'true', 'yes', 'on')
+
+
+def _admin_include_shipments(request):
+    include_shipments = request.GET.get('include_shipments', '').lower() in ('1', 'true', 'yes')
+    if not include_shipments:
+        include_shipments = request.GET.get('include_services', '').lower() in ('1', 'true', 'yes')
+    return include_shipments
+
+
+def _admin_catalog_products_qs(include_shipments):
+    products = Product.objects.prefetch_related('images', 'categories').order_by('id')
+    if include_shipments:
+        return products.filter(
+            Q(type=Product.TYPE_ITEM, exclude_from_catalog=False)
+            | Q(type=Product.TYPE_SHIPMENT)
+        ).exclude(type=Product.TYPE_SERVICE)
+    return products.filter(type=Product.TYPE_ITEM, exclude_from_catalog=False)
 
 
 def _admin_product_to_dict(request, product):
@@ -367,24 +391,60 @@ def api_admin_price_lists(request):
 @require_GET
 @require_authenticated_staff_or_superuser
 def api_admin_products(request):
-    products = Product.objects.prefetch_related('images', 'categories').order_by('id')
-    include_shipments = request.GET.get('include_shipments', '').lower() in ('1', 'true', 'yes')
-    if not include_shipments:
-        legacy_include = request.GET.get('include_services', '').lower() in ('1', 'true', 'yes')
-        include_shipments = legacy_include
-    if include_shipments:
-        products = products.filter(
-            Q(type=Product.TYPE_ITEM, exclude_from_catalog=False)
-            | Q(type=Product.TYPE_SHIPMENT)
-        ).exclude(type=Product.TYPE_SERVICE)
-    else:
-        products = products.filter(type=Product.TYPE_ITEM, exclude_from_catalog=False)
+    products = _admin_catalog_products_qs(_admin_include_shipments(request))
     categories = ProductCategory.objects.all().order_by('name')
     return JsonResponse(
         {
             'products': [_admin_product_to_dict(request, product) for product in products],
             'categories': [_category_to_dict(c) for c in categories],
         },
+        json_dumps_params={'ensure_ascii': False},
+    )
+
+
+@require_GET
+@require_authenticated_staff_or_superuser
+def api_admin_product_sales(request):
+    """
+    Sprzedaż produktów: ilość pozycji zamówień i suma `OrderItem.catalog_price`.
+
+    Wartość pochodzi z ceny katalogowej zapisanej w momencie zakupu. Rabat, płatnik
+    i cena rozliczenia (w tym gratis = 0) nie wchodzą do sumy.
+    """
+    period = (request.GET.get('period') or 'quarter').strip()
+    if period not in SALES_PERIOD_MONTHS and period != 'all':
+        return JsonResponse({'detail': 'Nieprawidłowy okres.'}, status=400)
+
+    products = list(_admin_catalog_products_qs(_admin_include_shipments(request)))
+    product_ids = [product.id for product in products]
+
+    items = OrderItem.objects.filter(product_id__in=product_ids).exclude(order__status='cancelled')
+    if period != 'all':
+        start = timezone.now() - relativedelta(months=SALES_PERIOD_MONTHS[period])
+        items = items.filter(order__created_at__gte=start)
+
+    aggregates = {
+        row['product_id']: row
+        for row in items.values('product_id').annotate(
+            quantity_sold=Count('id'),
+            total_value=Sum('catalog_price'),
+        )
+    }
+
+    rows = []
+    for product in products:
+        agg = aggregates.get(product.id)
+        quantity_sold = agg['quantity_sold'] if agg else 0
+        total_value = agg['total_value'] if agg and agg['total_value'] is not None else Decimal('0.00')
+        rows.append({
+            'product_id': product.id,
+            'name': product.name,
+            'quantity_sold': quantity_sold,
+            'total_value': str(Decimal(total_value).quantize(Decimal('0.01'))),
+        })
+
+    return JsonResponse(
+        {'period': period, 'rows': rows},
         json_dumps_params={'ensure_ascii': False},
     )
 

@@ -50,6 +50,7 @@ urlpatterns = [
     ),
     path('api/admin/price-lists/save/', views.api_save_price, name='api_save_price'),
     path('api/admin/products/', views.api_admin_products, name='api_admin_products'),
+    path('api/admin/products/sales/', views.api_admin_product_sales, name='api_admin_product_sales'),
     path('api/admin/products/add/', views.api_admin_add_product, name='api_admin_add_product'),
     path('api/admin/shipments/add/', views.api_admin_add_shipment, name='api_admin_add_shipment'),
     path('api/admin/products/edit/<int:product_id>/', views.api_admin_edit_product, name='api_admin_edit_product'),
